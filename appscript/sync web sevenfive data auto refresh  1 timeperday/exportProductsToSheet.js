@@ -93,23 +93,9 @@ function exportProductsToSheet() {
             }
           }
         }
-        images {
-          edges {
-            node {
-              id
-              url
-            }
-          }
-        }
-        metafields {
-          edges {
-            node {
-              namespace
-              key
-              value
-            }
-          }
-        }
+        featuredImage { url }
+        goodId: metafield(namespace: "custom", key: "good_id") { value }
+        spapartOrProduct: metafield(namespace: "custom", key: "spapart_or_product") { value }
       }
     }
   }
@@ -173,32 +159,33 @@ mutation BulkQuery($query: String!) {
       return;
     }
     
-    const products = {}, variants = {}, meta = {}, productImages = {};
-    const lines = res.getContentText().split('\n');
-    let totalLinesParsed = 0;
-    
+    const products = {}, variants = {};
+    const content = res.getContentText();
+    Logger.log(`  JSONL size: ${(content.length / 1024 / 1024).toFixed(2)} MB`);
+    const lines = content.split('\n');
+    let totalLinesParsed = 0, parseErrors = 0;
+
     lines.forEach(line => {
       if (!line.trim()) return;
       totalLinesParsed++;
       try {
         const obj = JSON.parse(line);
         const gid = obj.id || "", parent = obj.__parentId || "";
-        
+
         if (gid.indexOf("/Product/") !== -1 && !parent) products[gid] = obj;
         else if (gid.indexOf("/ProductVariant/") !== -1 && parent) {
           if (!variants[parent]) variants[parent] = [];
           variants[parent].push(obj);
-        } else if ((gid.indexOf("/ProductImage/") !== -1 || gid.indexOf("/Image/") !== -1) && parent) {
-          if (!productImages[parent]) productImages[parent] = [];
-          productImages[parent].push(obj.url);
-        } else if (obj.namespace && obj.key && parent) {
-          if (!meta[parent]) meta[parent] = {};
-          meta[parent][`${obj.namespace}.${obj.key}`] = obj.value;
         }
-      } catch (e) {}
+      } catch (e) {
+        parseErrors++;
+      }
     });
-    
+
     Logger.log(`  ${totalLinesParsed} total JSONL lines downloaded and parsed.`);
+    if (parseErrors > 0) {
+      throw new Error(`JSONL มีบรรทัดเสีย ${parseErrors} บรรทัด (ไฟล์อาจถูกตัด) — ยกเลิกการเขียนชีต`);
+    }
     
     const finalHeaders = [
       "custom.good_id", "Variant SKU", "Product GID", "Variant GID", "Inventory Item ID",
@@ -208,13 +195,12 @@ mutation BulkQuery($query: String!) {
     
     const allRowsData = [];
     Object.keys(products).forEach(pid => {
-      const p = products[pid], mf = meta[pid] || {}, pVariants = variants[pid] || [{}];
-      
+      const p = products[pid], pVariants = variants[pid] || [{}];
+
       pVariants.forEach(v => {
         const vid = v.id || "";
         const inv = (v.inventoryItem && v.inventoryItem.id) ? v.inventoryItem.id : "";
-        const vmf = meta[vid] || {}, pImgs = productImages[pid] || [];
-        
+
         const rowObj = {
           "Variant SKU": v.sku || "", "Product GID": pid, "Variant GID": vid,
           "Inventory Item ID": inv, "Handle": p.handle || "", "Title": p.title || "",
@@ -222,12 +208,11 @@ mutation BulkQuery($query: String!) {
           "Status": p.status || "", "Published": p.publishedAt ? "TRUE" : "FALSE",
           "Price": v.price != null ? v.price : "", "Compare At Price": v.compareAtPrice != null ? v.compareAtPrice : "",
           "Inventory": v.inventoryQuantity != null ? v.inventoryQuantity : "",
-          "Image Src": pImgs.length > 0 ? pImgs[0] : ""
+          "Image Src": p.featuredImage ? p.featuredImage.url : "",
+          "custom.good_id": p.goodId ? p.goodId.value : "",
+          "custom.spapart_or_product": p.spapartOrProduct ? p.spapartOrProduct.value : ""
         };
-        
-        Object.assign(rowObj, mf);
-        Object.assign(rowObj, vmf);
-        
+
         let goodId = rowObj["custom.good_id"];
         if (goodId != null && goodId !== "") {
           let parsed = parseInt(goodId, 10);
