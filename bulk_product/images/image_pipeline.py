@@ -164,6 +164,7 @@ canvas_var = tk.IntVar(value=800)
 product_var = tk.IntVar(value=500)
 quality_var = tk.IntVar(value=85)
 workers_var = tk.IntVar(value=2)
+MAX_WORKERS = 4  # rembg ใช้ทุก core อยู่แล้ว + แต่ละ thread กิน RAM ~1GB: เกินนี้ช้าลงและเสี่ยง RAM ไม่พอ
 
 tk.Label(frm_cfg, text="Canvas (px):").grid(row=0, column=0, sticky="w")
 tk.Entry(frm_cfg, textvariable=canvas_var, width=8).grid(row=0, column=1, padx=(6,18))
@@ -206,6 +207,12 @@ def start():
     except:
         messagebox.showerror("Error", "ค่าที่กรอกต้องเป็นตัวเลข")
         return
+    if w > MAX_WORKERS:
+        messagebox.showwarning(
+            "Threads",
+            f"Threads สูงสุด {MAX_WORKERS} (แนะนำ 2)\nใช้มากกว่านี้จะช้าลงและเสี่ยง RAM ไม่พอ\nจะใช้ {MAX_WORKERS} threads แทน")
+        w = MAX_WORKERS
+        workers_var.set(w)
     if psize > csize:
         if not messagebox.askyesno("ยืนยัน", "ขนาด Product ใหญ่กว่า Canvas — ต้องการดำเนินการต่อหรือไม่?"):
             return
