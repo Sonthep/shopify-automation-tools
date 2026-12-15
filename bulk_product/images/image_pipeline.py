@@ -24,7 +24,7 @@ def list_images(folder):
 def work_size(product_size):
     """ขนาดสูงสุดที่ต้องใช้ระหว่างประมวลผล
     - ผลลัพธ์สุดท้ายถูกย่อเหลือ product_size อยู่แล้ว เก็บไว้ 2 เท่าก็พอสำหรับ LANCZOS
-    - ไม่ต่ำกว่า 1024 เพราะโมเดล rembg (bria-rmbg) รับอินพุต 1024 -> mask เท่าเดิม"""
+    - ไม่ต่ำกว่า 1024 เพื่อเผื่อรายละเอียดขอบ (u2net ย่อเป็น 320 ภายในอยู่แล้ว -> mask เท่าเดิม)"""
     return max(1024, product_size * 2)
 
 def open_image_any(path, max_side):
@@ -223,7 +223,8 @@ btn.pack(pady=(0,10))
 
 # ===== สร้าง rembg session เพียงครั้งเดียว =====
 try:
-    SESSION = new_session()  # ใช้โมเดลดีฟอลต์ของ rembg
+    # ระบุ u2net ตรงๆ: rembg รุ่นใหม่เปลี่ยนค่าเริ่มต้นเป็น bria-rmbg ซึ่งช้ามาก (~18 วิ/รูป) และกิน RAM จนเครื่องไม่พอ
+    SESSION = new_session("u2net")
 except Exception as e:
     messagebox.showerror("rembg error", f"ไม่สามารถสร้าง session ได้\n{e}")
     root.destroy()
