@@ -3,6 +3,7 @@ import os
 import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import numpy as np
 from PIL import Image, ImageFile
 from rembg import remove, new_session
 import tkinter as tk
@@ -24,7 +25,7 @@ def list_images(folder):
 def work_size(product_size):
     """ขนาดสูงสุดที่ต้องใช้ระหว่างประมวลผล
     - ผลลัพธ์สุดท้ายถูกย่อเหลือ product_size อยู่แล้ว เก็บไว้ 2 เท่าก็พอสำหรับ LANCZOS
-    - ไม่ต่ำกว่า 1024 เพื่อเผื่อรายละเอียดขอบ (u2net ย่อเป็น 320 ภายในอยู่แล้ว -> mask เท่าเดิม)"""
+    - ไม่ต่ำกว่า 1024 เพราะ isnet-general-use รับอินพุต 1024 -> mask เท่าเดิม"""
     return max(1024, product_size * 2)
 
 def open_image_any(path, max_side):
@@ -40,9 +41,37 @@ def open_image_any(path, max_side):
     img.info.pop("exif", None)
     return img
 
-def remove_bg(img_rgba):
+# ===== โมเดลลบพื้นหลัง =====
+# isnet-general-use: ทำงานที่ 1024px เก็บชิ้นงานเส้นเล็ก (ท่อ, สาย) ได้ครบ ~1.3 วิ/รูป
+# u2net: เร็วกว่า (~0.5 วิ/รูป) แต่ย่อเหลือ 320px ชิ้นงานเส้นเล็กจะจางหาย; ดีกับสินค้าสีขาวบนพื้นขาว
+# (ไม่ใช้ค่าเริ่มต้นของ rembg รุ่นใหม่ = bria-rmbg เพราะช้ามาก ~18 วิ/รูป และกิน RAM จนเครื่องไม่พอ)
+MODELS = ("isnet-general-use", "u2net")
+# ช่วง alpha ที่ใช้ลบส่วนจาง (เช่น รอยขีดข่วนบนพื้นที่ isnet ติดมาบางๆ): <LO = โปร่งใส, >HI = ทึบ
+ALPHA_CLEANUP = {"isnet-general-use": (60, 200)}
+
+_sessions = {}
+_sessions_lock = threading.Lock()
+
+def get_session(model):
+    """สร้าง rembg session ครั้งเดียวต่อโมเดล (ครั้งแรกอาจต้องดาวน์โหลดโมเดล)"""
+    with _sessions_lock:
+        if model not in _sessions:
+            _sessions[model] = new_session(model)
+        return _sessions[model]
+
+def clean_alpha(img_rgba, lo, hi):
+    """ยืด alpha: ค่าต่ำกว่า lo -> 0, สูงกว่า hi -> 255, ระหว่างนั้นไล่ระดับ (ขอบยังนุ่ม)"""
+    a = np.asarray(img_rgba.getchannel("A"), dtype=np.float32)
+    a = np.clip((a - lo) / (hi - lo), 0.0, 1.0) * 255.0
+    img_rgba.putalpha(Image.fromarray(a.astype(np.uint8)))
+    return img_rgba
+
+def remove_bg(img_rgba, model):
     """ลบพื้นหลังด้วย rembg (ส่ง PIL Image ตรงๆ ไม่ต้อง encode/decode PNG)"""
-    return remove(img_rgba, session=SESSION).convert("RGBA")
+    out = remove(img_rgba, session=get_session(model)).convert("RGBA")
+    if model in ALPHA_CLEANUP:
+        out = clean_alpha(out, *ALPHA_CLEANUP[model])
+    return out
 
 def place_on_canvas(img_rgba, canvas_size, product_size, bg_color=(255, 255, 255)):
     """ย่อภาพ (longest side = product_size) แล้ววางกึ่งกลางบน canvas สี่เหลี่ยม"""
@@ -56,10 +85,10 @@ def place_on_canvas(img_rgba, canvas_size, product_size, bg_color=(255, 255, 255
     canvas.paste(img, (px, py), img.split()[3])  # ใช้ alpha เป็น mask
     return canvas
 
-def process_one_inplace(input_path, canvas_size, product_size, jpg_quality=85):
+def process_one_inplace(input_path, canvas_size, product_size, jpg_quality=85, model=MODELS[0]):
     """ประมวลผลทีละไฟล์และบันทึกทับไฟล์เดิมอย่างปลอดภัย"""
     src = open_image_any(input_path, work_size(product_size))
-    no_bg = remove_bg(src)
+    no_bg = remove_bg(src, model)
     result = place_on_canvas(no_bg, canvas_size, product_size)
 
     ext = os.path.splitext(input_path)[1].lower()
@@ -76,7 +105,7 @@ def process_one_inplace(input_path, canvas_size, product_size, jpg_quality=85):
 
     os.replace(temp_path, input_path)
 
-def run_pipeline(src_folder, canvas_size, product_size, jpg_quality, workers,
+def run_pipeline(src_folder, canvas_size, product_size, jpg_quality, workers, model,
                  log_widget, progressbar, lbl_status, start_button):
     files = list_images(src_folder)
     total = len(files)
@@ -90,9 +119,14 @@ def run_pipeline(src_folder, canvas_size, product_size, jpg_quality, workers,
     events = queue.Queue()
 
     def worker():
+        try:
+            get_session(model)  # โหลด/ดาวน์โหลดโมเดลก่อนเริ่ม จะได้ไม่ error ทุกไฟล์
+        except Exception as e:
+            events.put(("fatal", f"ไม่สามารถโหลดโมเดล {model} ได้\n{e}"))
+            return
         # onnxruntime session ใช้ร่วมกันหลาย thread ได้; PIL decode/resize/save ปล่อย GIL
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = {ex.submit(process_one_inplace, p, canvas_size, product_size, jpg_quality): p
+            futs = {ex.submit(process_one_inplace, p, canvas_size, product_size, jpg_quality, model): p
                     for p in files}
             for fut in as_completed(futs):
                 rel = os.path.relpath(futs[fut], src_folder)
@@ -113,6 +147,11 @@ def run_pipeline(src_folder, canvas_size, product_size, jpg_quality, workers,
                 if ev is None:
                     finish()
                     return
+                if ev[0] == "fatal":
+                    lbl_status.config(text="ผิดพลาด: โหลดโมเดลไม่สำเร็จ")
+                    start_button.config(state="normal")
+                    messagebox.showerror("rembg error", ev[1])
+                    return
                 ok, msg = ev
                 state["done"] += 1
                 state["errors"] += 0 if ok else 1
@@ -120,7 +159,7 @@ def run_pipeline(src_folder, canvas_size, product_size, jpg_quality, workers,
         except queue.Empty:
             pass
         progressbar["value"] = state["done"]
-        lbl_status.config(text=f"กำลังประมวลผล {state['done']}/{total} ไฟล์")
+        lbl_status.config(text=f"กำลังประมวลผล {state['done']}/{total} ไฟล์ ({model})")
         log_widget.see(tk.END)
         root.after(100, poll)
 
@@ -139,7 +178,7 @@ def run_pipeline(src_folder, canvas_size, product_size, jpg_quality, workers,
 # ========================= GUI =========================
 root = tk.Tk()
 root.title("BG Remover → 800x800 Canvas (with Progress)")
-root.geometry("700x460")
+root.geometry("760x500")
 
 # เลือกโฟลเดอร์ต้นทาง
 frm_sel = tk.Frame(root)
@@ -164,6 +203,7 @@ canvas_var = tk.IntVar(value=800)
 product_var = tk.IntVar(value=500)
 quality_var = tk.IntVar(value=85)
 workers_var = tk.IntVar(value=2)
+model_var = tk.StringVar(value=MODELS[0])
 MAX_WORKERS = 4  # rembg ใช้ทุก core อยู่แล้ว + แต่ละ thread กิน RAM ~1GB: เกินนี้ช้าลงและเสี่ยง RAM ไม่พอ
 
 tk.Label(frm_cfg, text="Canvas (px):").grid(row=0, column=0, sticky="w")
@@ -177,6 +217,12 @@ tk.Entry(frm_cfg, textvariable=quality_var, width=6).grid(row=0, column=5, padx=
 
 tk.Label(frm_cfg, text="Threads:").grid(row=0, column=6, sticky="w")
 tk.Entry(frm_cfg, textvariable=workers_var, width=4).grid(row=0, column=7, padx=(6,18))
+
+tk.Label(frm_cfg, text="Model:").grid(row=1, column=0, sticky="w", pady=(6,0))
+ttk.Combobox(frm_cfg, textvariable=model_var, values=MODELS, state="readonly", width=20).grid(
+    row=1, column=1, columnspan=3, sticky="w", padx=6, pady=(6,0))
+tk.Label(frm_cfg, text="isnet = แม่นกว่า (ชิ้นงานเส้นเล็ก) | u2net = เร็วกว่า (ลองใช้ถ้าสินค้าสีขาวขาดหาย)",
+         fg="gray").grid(row=1, column=4, columnspan=4, sticky="w", pady=(6,0))
 
 # Log + Progress
 frm_prog = tk.Frame(root)
@@ -216,19 +262,10 @@ def start():
     if psize > csize:
         if not messagebox.askyesno("ยืนยัน", "ขนาด Product ใหญ่กว่า Canvas — ต้องการดำเนินการต่อหรือไม่?"):
             return
-    run_pipeline(src, csize, psize, q, w, log, pb, status, btn)
+    run_pipeline(src, csize, psize, q, w, model_var.get(), log, pb, status, btn)
 
 btn = tk.Button(root, text="▶ เริ่มประมวลผล", command=start)
 btn.pack(pady=(0,10))
-
-# ===== สร้าง rembg session เพียงครั้งเดียว =====
-try:
-    # ระบุ u2net ตรงๆ: rembg รุ่นใหม่เปลี่ยนค่าเริ่มต้นเป็น bria-rmbg ซึ่งช้ามาก (~18 วิ/รูป) และกิน RAM จนเครื่องไม่พอ
-    SESSION = new_session("u2net")
-except Exception as e:
-    messagebox.showerror("rembg error", f"ไม่สามารถสร้าง session ได้\n{e}")
-    root.destroy()
-    raise SystemExit
 
 root.mainloop()
 
