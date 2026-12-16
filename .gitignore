@@ -30,6 +30,7 @@ bulk_product/failed.csv
 # images: temp image folders
 bulk_product/images/update_image/
 bulk_product/images/data/
+_run_all_errors.txt
 
 # ============================================================
 # scripts: output files
